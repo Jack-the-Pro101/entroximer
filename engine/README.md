@@ -35,7 +35,7 @@ managed by the engine (below).
 YouTube changes break yt-dlp regularly, so the engine can own its yt-dlp instead of depending on
 whatever is installed (`ENTROXIMER_YTDLP_MANAGED=true`, the default in the container image). It
 installs yt-dlp into a Python virtual environment under the data directory on first start and
-checks for a newer release every day. Each version gets its own directory and is switched in
+checks for a newer build every day. Each version gets its own directory and is switched in
 atomically once it works, so running downloads are never disturbed.
 
 ```sh
@@ -44,7 +44,8 @@ entroximer ytdlp update            # install or update now, also while the engin
 podman exec <container> entroximer ytdlp update
 ```
 
-Use `ENTROXIMER_YTDLP_NIGHTLY=true` to follow nightly builds, which get YouTube fixes first, pin
+It follows yt-dlp's nightly builds, which get YouTube fixes first; `ENTROXIMER_YTDLP_NIGHTLY=false`
+follows releases instead, from the first release newer than the installed nightly. Pin
 with `ENTROXIMER_YTDLP_PACKAGE='yt-dlp[default,curl-cffi]==<version>'`, or try a test build such
 as yt-dlp's SABR branch (PR #13515) with
 `ENTROXIMER_YTDLP_PACKAGE='yt-dlp[default,curl-cffi] @ git+https://github.com/coletdjnz/yt-dlp-dev@feat/youtube/sabr'`.
@@ -626,7 +627,7 @@ Every option is a flag or an environment variable (`entroximer --help`).
 | `ENTROXIMER_YTDLP_MANAGED` | off (on in the image) | Let the engine install and update yt-dlp |
 | `ENTROXIMER_YTDLP_PACKAGE` | `yt-dlp[default,curl-cffi]` | pip requirement for the managed install |
 | `ENTROXIMER_YTDLP_PLUGINS` | | More pip requirements for the managed install, whitespace separated, e.g. `bgutil-ytdlp-pot-provider==<version>` |
-| `ENTROXIMER_YTDLP_NIGHTLY` | off | Install nightly builds |
+| `ENTROXIMER_YTDLP_NIGHTLY` | on | Install nightly builds; `false` installs releases |
 | `ENTROXIMER_YTDLP_UPDATE_HOURS` | `24` | Update check interval; `0` installs once and never updates |
 | `ENTROXIMER_YTDLP`, `ENTROXIMER_FFMPEG`, `ENTROXIMER_FFPROBE` | `yt-dlp`, `ffmpeg`, `ffprobe` | Executables (`ENTROXIMER_YTDLP` only when not managed) |
 | `ENTROXIMER_CHROMIUM` | first found on `PATH` | Chromium executable that rotates the YouTube session's cookies |

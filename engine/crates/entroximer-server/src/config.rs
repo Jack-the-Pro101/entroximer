@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::builder::BoolishValueParser;
-use clap::{Args, ValueEnum};
+use clap::{ArgAction, Args, ValueEnum};
 use entroximer_core::player::PlayerConfig;
 use entroximer_core::timeline::{CacheBudget, RetentionConfig, SpillConfig};
 use reqwest::Url;
@@ -167,8 +167,16 @@ pub struct YtDlpConfig {
     )]
     pub plugins: ExtraArgs,
 
-    /// Install yt-dlp's nightly builds, which get YouTube fixes first.
-    #[arg(long = "ytdlp-nightly", env = "ENTROXIMER_YTDLP_NIGHTLY", value_parser = BoolishValueParser::new())]
+    /// Install yt-dlp's nightly builds, which get YouTube fixes first; `false` follows releases.
+    #[arg(
+        long = "ytdlp-nightly",
+        env = "ENTROXIMER_YTDLP_NIGHTLY",
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        default_value_t = true,
+        default_missing_value = "true",
+        value_parser = BoolishValueParser::new()
+    )]
     pub nightly: bool,
 
     /// Hours between checks for a newer managed yt-dlp while serving; 0 disables them.
@@ -646,6 +654,23 @@ mod tests {
         for refused in ["0", "-2", "NaN", "inf", "much"] {
             assert!(parse_forward_bias(refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn ytdlp_follows_nightly_builds_unless_told_not_to() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            ytdlp: YtDlpConfig,
+        }
+        let nightly = |args: &[&str]| {
+            let args = std::iter::once("entroximer").chain(args.iter().copied());
+            <Cli as clap::Parser>::try_parse_from(args).map(|cli| cli.ytdlp.nightly)
+        };
+        assert!(nightly(&[]).unwrap());
+        assert!(nightly(&["--ytdlp-nightly"]).unwrap());
+        assert!(!nightly(&["--ytdlp-nightly", "false"]).unwrap());
+        assert!(!nightly(&["--ytdlp-nightly=off"]).unwrap());
     }
 
     #[test]
