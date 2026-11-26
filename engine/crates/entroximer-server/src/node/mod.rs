@@ -183,8 +183,10 @@ impl Node {
         }
     }
 
+    /// The track a selector plays, ready to play: an encoded track, a query's track (the first
+    /// one it finds), with the selector's options.
     pub async fn load(&self, selector: &TrackSelector) -> Result<Loaded, ApiError> {
-        self.settings.limits.check(selector)?;
+        self.check(selector)?;
         let loaded = match selector {
             TrackSelector::Encoded { encoded, .. } => self.tracks.get(&self.ctx, encoded).await?,
             TrackSelector::Query {
@@ -202,26 +204,26 @@ impl Node {
     /// when it comes up), a query (or a stand-in for one) as a loading item, which the player
     /// loads in the background.
     pub fn queue_item(&self, selector: &TrackSelector) -> Result<QueueItem, ApiError> {
-        self.settings.limits.check(selector)?;
+        self.check(selector)?;
         let times = selector.times();
         Ok(match selector {
             TrackSelector::Encoded {
                 encoded, user_data, ..
             } => {
                 let found = decode(encoded)?;
-                let track = times.apply(Track {
+                let mut track = times.apply(Track {
                     encoded: encoded.clone(),
                     info: found.info,
                     user_data: user_data.clone(),
                     start_time: None,
                     end_time: None,
+                    prefer_stream: None,
                 })?;
+                track.set_prefers_stream(selector.prefers_stream());
                 if found.reference.source == QUERY_SOURCE {
-                    let query = found.reference.uri;
                     let pending = Pending {
-                        query,
-                        start_index: None,
-                        now: false,
+                        prefer_stream: selector.prefers_stream(),
+                        ..Pending::new(found.reference.uri, None)
                     };
                     QueueItem::loading(track, pending)
                 } else {
@@ -238,17 +240,30 @@ impl Node {
                 if query.is_empty() {
                     return Err(ApiError::new(ErrorCode::BadRequest, "a query is empty"));
                 }
-                // checked against the track once it loads
-                QueueItem::loading(
-                    times.apply(stand_in(query, user_data.as_ref()))?,
-                    Pending {
-                        query: query.to_owned(),
-                        start_index: as_index(*start_index),
-                        now: false,
-                    },
-                )
+                // checked against the track once it loads; the stand-in has the first track's
+                // options, and the others wait for theirs
+                let mut stand_in = times.apply(stand_in(query, user_data.as_ref()))?;
+                stand_in.set_prefers_stream(selector.first_prefers_stream());
+                let pending = Pending {
+                    prefer_stream: selector.prefers_stream(),
+                    items: selector
+                        .items()
+                        .iter()
+                        .filter(|item| item.index > 0)
+                        .cloned()
+                        .collect(),
+                    ..Pending::new(query.to_owned(), as_index(*start_index))
+                };
+                QueueItem::loading(stand_in, pending)
             }
         })
+    }
+
+    /// Refuses a selector that asks for more than the engine holds, or for options that make no
+    /// sense.
+    fn check(&self, selector: &TrackSelector) -> Result<(), ApiError> {
+        self.settings.limits.check(selector)?;
+        selector.check_items(player::MAX_QUEUE_LENGTH)
     }
 
     pub fn stats(&self) -> Stats {

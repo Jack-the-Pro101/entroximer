@@ -12,7 +12,9 @@ use anyhow::Context;
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, Args, ValueEnum};
 use entroximer_core::player::PlayerConfig;
-use entroximer_core::timeline::{CacheBudget, RetentionConfig, SpillConfig};
+use entroximer_core::timeline::{
+    CacheBudget, JUDGED_FROM, RetentionConfig, SpillConfig, TICKS_PER_SECOND,
+};
 use reqwest::Url;
 use tokio::sync::Semaphore;
 
@@ -27,6 +29,9 @@ use crate::uploads::{UploadLimits, UploadStore};
 use crate::youtube::{AuthPolicy, YouTube};
 
 const MIB: u64 = 1 << 20;
+
+/// See [`MediaConfig::stream_ahead_secs`].
+const MIN_STREAM_AHEAD_SECS: u64 = (JUDGED_FROM / TICKS_PER_SECOND) as u64;
 
 #[derive(Clone, Debug, Args)]
 pub struct MediaConfig {
@@ -109,6 +114,28 @@ pub struct MediaConfig {
     /// others. 0 keeps none.
     #[arg(long, env = "ENTROXIMER_LOOP_CACHE_MB", default_value_t = 1024)]
     pub loop_cache_mb: u64,
+
+    /// Seconds past the playhead that each download of a streamed track fetches before it
+    /// stops; at least 45, as the second download, opened this far in, tells whether a link's
+    /// server honours ranges.
+    #[arg(
+        long,
+        env = "ENTROXIMER_STREAM_AHEAD_SECS",
+        default_value_t = 120,
+        value_parser = clap::value_parser!(u64).range(MIN_STREAM_AHEAD_SECS..)
+    )]
+    pub stream_ahead_secs: u64,
+
+    /// A streamed track's next download starts once fewer seconds than this are left of what
+    /// it has fetched; at most half of `stream_ahead_secs`, so that each download fetches
+    /// something.
+    #[arg(
+        long,
+        env = "ENTROXIMER_STREAM_REFILL_SECS",
+        default_value_t = 60,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub stream_refill_secs: u64,
 }
 
 impl MediaConfig {
@@ -133,6 +160,17 @@ impl MediaConfig {
         } else {
             self.loop_cache_mb * MIB
         }
+    }
+
+    /// Refuses a refill mark above half the stream's buffer, rather than quietly lowering it.
+    fn check_stream_marks(&self) -> anyhow::Result<()> {
+        let (ahead, refill) = (self.stream_ahead_secs, self.stream_refill_secs);
+        anyhow::ensure!(
+            refill.saturating_mul(2) <= ahead,
+            "ENTROXIMER_STREAM_REFILL_SECS ({refill}) must be at most half of \
+             ENTROXIMER_STREAM_AHEAD_SECS ({ahead}), so that each download fetches something"
+        );
+        Ok(())
     }
 }
 
@@ -488,6 +526,7 @@ pub struct YtDlpRuns {
 impl MediaContext {
     /// Within a Tokio runtime, which the proxy for clients' links (see [`Egress`]) runs on.
     pub fn new(config: MediaConfig) -> anyhow::Result<Self> {
+        config.check_stream_marks()?;
         let cache = CacheDir::acquire(&config.cache_root())?;
         let egress = if config.sources.allow_private_urls {
             None
@@ -575,6 +614,8 @@ impl MediaContext {
                 spill,
                 budget: Some(Arc::clone(&self.cache_budget)),
             },
+            stream_ahead: Duration::from_secs(c.stream_ahead_secs),
+            stream_refill: Duration::from_secs(c.stream_refill_secs),
             ..PlayerConfig::default()
         }
     }
@@ -654,6 +695,27 @@ mod tests {
         for refused in ["0", "-2", "NaN", "inf", "much"] {
             assert!(parse_forward_bias(refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn the_stream_refill_mark_is_at_most_half_the_buffer() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            media: MediaConfig,
+        }
+        let check = |args: &[&str]| {
+            let args = std::iter::once("entroximer").chain(args.iter().copied());
+            let cli = <Cli as clap::Parser>::try_parse_from(args).map_err(|e| e.to_string())?;
+            cli.media.check_stream_marks().map_err(|e| e.to_string())
+        };
+        assert!(check(&[]).is_ok());
+        assert!(check(&["--stream-ahead-secs", "300", "--stream-refill-secs", "150"]).is_ok());
+        assert!(check(&["--stream-ahead-secs", "301", "--stream-refill-secs", "150"]).is_ok());
+        assert!(check(&["--stream-ahead-secs", "90"]).is_err());
+        assert!(check(&["--stream-refill-secs", "0"]).is_err());
+        assert!(check(&["--stream-ahead-secs", "45", "--stream-refill-secs", "22"]).is_ok());
+        assert!(check(&["--stream-ahead-secs", "44", "--stream-refill-secs", "22"]).is_err());
     }
 
     #[test]

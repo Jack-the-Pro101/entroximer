@@ -339,6 +339,17 @@ impl Deck {
             .map(|voice| &voice.track.player)
     }
 
+    /// [`Self::players`], to change.
+    pub fn players_mut(&mut self) -> impl Iterator<Item = &mut Player> {
+        let tracks = &mut self.tracks;
+        tracks
+            .current
+            .iter_mut()
+            .chain(&mut tracks.others)
+            .chain(&mut tracks.next)
+            .map(|voice| &mut voice.track.player)
+    }
+
     pub fn drain_events(&mut self) -> Vec<DeckEvent> {
         std::mem::take(&mut self.tracks.events)
     }

@@ -53,13 +53,18 @@ impl GuildPlayer {
             .upgrade()?
             .loop_cache
             .get(&item.track.encoded, times)?;
+        let player = Player::from_kept(Handle::current(), &kept, times.start_ticks());
+        // what plays is on disk, but the kept media may stream what follows its end time
+        if !item.track.prefers_stream() {
+            player.stream_control().download();
+        }
         Some(DeckTrack {
             id: self.next_track.fetch_add(1, Ordering::Relaxed),
             // media kept only up to the item's end time does not tell its length
             length: kept
                 .length()
                 .or(item.track.info.length.map(Millis::to_ticks)),
-            player: Player::from_kept(Handle::current(), &kept, times.start_ticks()),
+            player,
             start: times.start_ticks().unwrap_or(0),
             end_at: times.end_ticks(),
         })

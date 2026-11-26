@@ -6,6 +6,10 @@
 //! Links are fetched through the proxy for clients' links (see `egress`), by the engine, ffprobe
 //! and ffmpeg alike, so that neither they nor what they lead to (a redirect, an HLS playlist's
 //! segments) reach the engine's own machine or a private network. Files are read as they are.
+//!
+//! Files and HLS playlists stream, and so do links whose server answers the range request the
+//! engine sends them as it loads them (see `streaming`); radio and other live streams play as
+//! they come.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -15,14 +19,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use entroximer_core::producer::ffmpeg::FfmpegProducer;
-use reqwest::Url;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, RANGE};
+use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 
 use super::provider::{Provider, ProviderDescriptor};
 use super::{
-    FoundTrack, Listing, LoadOutcome, ResolveError, ResolvedTrack, TrackInfo, TrackRef, artwork,
-    egress, local, net,
+    FoundTrack, Listing, LoadOutcome, ResolveError, ResolvedTrack, StreamSupport, TrackInfo,
+    TrackRef, artwork, egress, local, net,
 };
 use crate::api::protocol::Millis;
 use crate::config::MediaContext;
@@ -112,6 +116,8 @@ struct Head {
     live: bool,
     /// The radio station's name.
     station: Option<String>,
+    /// Whether it answers range requests, as it answered the one sent; see `streaming`.
+    ranges: bool,
 }
 
 impl Head {
@@ -143,6 +149,8 @@ impl Head {
             content_type: header(CONTENT_TYPE.as_str()),
             live: icy || endless,
             station: header("icy-name"),
+            // part of the media, rather than all of it
+            ranges: status == StatusCode::PARTIAL_CONTENT,
         })
     }
 
@@ -169,12 +177,28 @@ fn text(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 fn has_media_extension(url: &Url) -> bool {
+    extension(url).is_some_and(|extension| MEDIA_EXTENSIONS.contains(&extension.as_str()))
+}
+
+/// The extension of the file a link names, lowercased.
+fn extension(url: &Url) -> Option<String> {
     url.path_segments()
         .and_then(|mut segments| segments.next_back())
         .and_then(|name| name.rsplit_once('.'))
-        .is_some_and(|(_, extension)| {
-            MEDIA_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-        })
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+}
+
+/// Whether a link is an HLS playlist, which ffmpeg seeks in by segment, whatever its server
+/// does with ranges.
+fn is_hls(input: &str, head: Option<&Head>) -> bool {
+    let by_type = head
+        .and_then(|head| head.content_type.as_deref())
+        .is_some_and(|content_type| {
+            let essence = content_type.split(';').next().unwrap_or_default().trim();
+            essence.eq_ignore_ascii_case("application/vnd.apple.mpegurl")
+                || essence.eq_ignore_ascii_case("application/x-mpegurl")
+        });
+    by_type || Url::parse(input).is_ok_and(|url| extension(&url).as_deref() == Some("m3u8"))
 }
 
 /// A file on the engine's host, read with ffprobe and played through ffmpeg.
@@ -235,10 +259,17 @@ async fn describe(
         http_proxy: proxy.map(Url::to_string),
         ..FfmpegProducer::new(&ctx.config.ffmpeg, input)
     };
+    // a file has no server to ask; ffmpeg seeks in it as it pleases
+    let streams = !live && (head.is_none_or(|head| head.ranges) || is_hls(input, head));
     Ok(ResolvedTrack {
         track: FoundTrack { reference, info },
         producer: Arc::new(producer),
         valid_until: None,
+        streaming: if streams {
+            StreamSupport::Yes
+        } else {
+            StreamSupport::No
+        },
     })
 }
 
@@ -519,6 +550,7 @@ mod tests {
             content_type: Some(content_type.into()),
             live: false,
             station: None,
+            ranges: false,
         };
         assert!(head("audio/mpeg").is_media());
         assert!(head("application/ogg; charset=binary").is_media());

@@ -264,11 +264,19 @@ impl GuildPlayer {
         let mut room = (self.max_queue_bytes + item.bytes()).saturating_sub(state.queue.bytes());
         let mut items: Vec<QueueItem> = tracks
             .into_iter()
-            .map(|track| {
-                QueueItem::new(Track {
+            .enumerate()
+            .map(|(index, track)| {
+                let mut track = Track {
                     user_data: user_data.cloned(),
                     ..track
-                })
+                };
+                // the first one has the item's own options already
+                if index == 0 {
+                    track.prefer_stream = item.track.prefer_stream;
+                } else if let Some(pending) = item.pending() {
+                    item_options(&mut track, index, pending);
+                }
+                QueueItem::new(track)
             })
             .enumerate()
             .take_while(|(index, item)| {
@@ -322,6 +330,24 @@ impl GuildPlayer {
     }
 }
 
+/// Puts on `track`, the one at `index` that `pending` found (after its first), the options asked
+/// for it. Its times are checked once it comes up, against its whole metadata, rather than
+/// now: a playlist's listing often does not tell a track's length.
+fn item_options(track: &mut Track, index: usize, pending: &Pending) {
+    let options = pending
+        .items
+        .iter()
+        .find(|options| options.index as usize == index);
+    let prefers = options.and_then(|options| options.prefer_stream);
+    track.set_prefers_stream(prefers.unwrap_or(pending.prefer_stream));
+    if let Some(options) = options {
+        // checked on their own when they were asked for
+        let times = options.times(Times::default());
+        track.start_time = times.start.filter(|start| start.0 > 0);
+        track.end_time = times.end;
+    }
+}
+
 /// Loads what a loading item stands for.
 async fn find(node: &Node, pending: Pending) -> Result<Found, ApiError> {
     let ctx = &node.ctx;
@@ -329,6 +355,7 @@ async fn find(node: &Node, pending: Pending) -> Result<Found, ApiError> {
         query,
         start_index,
         now,
+        ..
     } = pending;
     let listing = Listing::Queue {
         start_index,

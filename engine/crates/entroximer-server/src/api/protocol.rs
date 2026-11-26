@@ -350,6 +350,12 @@ pub struct PlayerUpdate {
 /// its events show them. The engine does not read them from links. For a query, they apply to
 /// the track it finds, or the first of a playlist's. A track that is a stream, or shorter than
 /// `startTime`, is refused.
+///
+/// `preferStream` (true unless given) streams the track where its source allows: the engine
+/// fetches its media a little ahead of playback, from wherever playback is, instead of
+/// downloading it whole. For a query, it applies to every track it finds.
+///
+/// A query's `items` set these for single tracks it finds, by their index.
 #[derive(Clone, Debug, Deserialize, TS)]
 #[serde(untagged)]
 pub enum TrackSelector {
@@ -368,6 +374,10 @@ pub enum TrackSelector {
         #[serde(default, rename = "endTime")]
         #[ts(optional)]
         end_time: Option<Millis>,
+        /// Whether to stream the track where its source allows; true if absent.
+        #[serde(default, rename = "preferStream")]
+        #[ts(optional)]
+        prefer_stream: Option<bool>,
     },
     Query {
         query: String,
@@ -387,7 +397,50 @@ pub enum TrackSelector {
         #[serde(default, rename = "endTime")]
         #[ts(optional)]
         end_time: Option<Millis>,
+        /// Whether to stream the tracks found where their source allows; true if absent.
+        #[serde(default, rename = "preferStream")]
+        #[ts(optional)]
+        prefer_stream: Option<bool>,
+        /// Options of single tracks found, by their index among them, in place of the ones
+        /// above.
+        #[serde(default)]
+        #[ts(optional)]
+        items: Option<Vec<ItemOptions>>,
     },
+}
+
+/// Options of one of the tracks a query finds: for a playlist, of one of the tracks it queues.
+/// What an entry leaves out, the query's own options give.
+///
+/// The first track (`index` 0) is the one it starts from, and its times are checked as the
+/// query's own are. The others' are checked once they come up: a track that cannot play its
+/// times then fails (`trackError`), and the queue goes on. Entries past the tracks found are
+/// ignored.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ItemOptions {
+    /// Counted from 0 among the tracks the query finds (from its `startIndex`, for a playlist).
+    pub index: u32,
+    /// Where the track starts playing.
+    #[ts(optional)]
+    pub start_time: Option<Millis>,
+    /// Where the track stops.
+    #[ts(optional)]
+    pub end_time: Option<Millis>,
+    /// Whether to stream the track where its source allows.
+    #[ts(optional)]
+    pub prefer_stream: Option<bool>,
+}
+
+impl ItemOptions {
+    /// Its times, falling back on `defaults`.
+    pub fn times(&self, defaults: Times) -> Times {
+        Times {
+            start: self.start_time.or(defaults.start),
+            end: self.end_time.or(defaults.end),
+        }
+    }
 }
 
 impl TrackSelector {
@@ -397,9 +450,9 @@ impl TrackSelector {
         }
     }
 
-    /// The part of the track to play, as given.
+    /// The part of the track to play, as given; for a query, of the first track it finds.
     pub fn times(&self) -> Times {
-        match self {
+        let own = match self {
             Self::Encoded {
                 start_time,
                 end_time,
@@ -413,7 +466,67 @@ impl TrackSelector {
                 start: *start_time,
                 end: *end_time,
             },
+        };
+        match self.item(0) {
+            Some(first) => first.times(own),
+            None => own,
         }
+    }
+
+    /// Whether the tracks it plays prefer to stream, unless an item says otherwise.
+    pub fn prefers_stream(&self) -> bool {
+        match self {
+            Self::Encoded { prefer_stream, .. } | Self::Query { prefer_stream, .. } => {
+                prefer_stream.unwrap_or(true)
+            }
+        }
+    }
+
+    /// Whether the first track it plays prefers to stream.
+    pub fn first_prefers_stream(&self) -> bool {
+        self.item(0)
+            .and_then(|first| first.prefer_stream)
+            .unwrap_or_else(|| self.prefers_stream())
+    }
+
+    /// A query's options for its tracks.
+    pub fn items(&self) -> &[ItemOptions] {
+        match self {
+            Self::Query {
+                items: Some(items), ..
+            } => items,
+            _ => &[],
+        }
+    }
+
+    fn item(&self, index: u32) -> Option<&ItemOptions> {
+        self.items().iter().find(|item| item.index == index)
+    }
+
+    /// Checks the options of single tracks: each index at most once, each one's times on their
+    /// own (see [`Times::checked`]), and at most `max` of them.
+    pub fn check_items(&self, max: usize) -> Result<(), ApiError> {
+        let items = self.items();
+        if items.len() > max {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "`items` may hold at most {max} entries; this one holds {}",
+                    items.len()
+                ),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for item in items {
+            if !seen.insert(item.index) {
+                return Err(ApiError::new(
+                    ErrorCode::BadRequest,
+                    format!("`items` has index {} more than once", item.index),
+                ));
+            }
+            item.times(Times::default()).checked()?;
+        }
+        Ok(())
     }
 }
 
@@ -913,6 +1026,23 @@ pub struct Track {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub end_time: Option<Millis>,
+    /// `false` if the client asked for the track to download rather than stream; absent (it
+    /// streams where its source allows) otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub prefer_stream: Option<bool>,
+}
+
+impl Track {
+    /// Whether it streams where its source allows.
+    pub fn prefers_stream(&self) -> bool {
+        self.prefer_stream != Some(false)
+    }
+
+    /// Records whether it prefers to stream, as clients see it: only `false` shows.
+    pub fn set_prefers_stream(&mut self, prefers: bool) {
+        self.prefer_stream = (!prefers).then_some(false);
+    }
 }
 
 #[derive(Clone, Debug, Serialize, TS)]

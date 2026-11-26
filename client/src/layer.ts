@@ -46,6 +46,8 @@ export interface ClipOptions {
   loop?: boolean;
   /** Data echoed in the clip's track, e.g. who played it. */
   userData?: JsonValue;
+  /** Whether to stream the sound where its source allows; true if absent (or the track's own). */
+  preferStream?: boolean;
 }
 
 /** Layer settings `configure` takes; absent ones are left alone. */
@@ -167,7 +169,12 @@ export class Layer extends Emitter<LayerEvents> {
         guildId: this.guildId,
         layer: this.name,
         clipId,
-        track: selector(track, { userData: options.userData, startTime: options.startAt, endTime: options.endAt }),
+        track: selector(track, {
+          userData: options.userData,
+          startTime: options.startAt,
+          endTime: options.endAt,
+          preferStream: options.preferStream,
+        }),
         ...(options.volume === undefined ? {} : { volume: whole(options.volume) }),
         ...(options.fadeIn === undefined ? {} : { fadeIn: whole(options.fadeIn) }),
         ...(options.fadeOut === undefined ? {} : { fadeOut: whole(options.fadeOut) }),

@@ -293,6 +293,7 @@ impl GuildPlayer {
                         user_data: item.track.user_data.take(),
                         start_time: item.track.start_time,
                         end_time: item.track.end_time,
+                        prefer_stream: item.track.prefer_stream,
                         ..loaded.track.clone()
                     };
                     let change = state.queue.update(&item.id, track.clone());

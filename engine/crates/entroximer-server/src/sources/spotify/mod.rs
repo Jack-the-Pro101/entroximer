@@ -498,6 +498,7 @@ fn as_spotify(track: &FoundTrack, mirror: ResolvedTrack) -> ResolvedTrack {
         },
         producer: mirror.producer,
         valid_until: mirror.valid_until,
+        streaming: mirror.streaming,
     }
 }
 

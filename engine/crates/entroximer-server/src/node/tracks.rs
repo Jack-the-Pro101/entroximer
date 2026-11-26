@@ -1,13 +1,18 @@
 //! Tracks as clients see them: loading and searching, the `encoded` form, and short-lived caches
 //! so that playing a track right after loading it, or repeating a search (e.g. while a user
 //! types into an autocomplete field), does not ask the source again.
+//!
+//! Also whether a track that is to play streams or downloads (see [`fetch`]): it streams if it
+//! prefers to (as tracks do unless their client says otherwise) and its media can, as far as is
+//! known (see `sources::streaming`).
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use entroximer_core::error::display_chain;
+use entroximer_core::player::Player;
 use entroximer_core::producer::Producer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,7 +24,8 @@ use crate::sources::spotify::SpotifyError;
 use crate::sources::upload;
 use crate::sources::ytdlp::{Failure, Restriction};
 use crate::sources::{
-    FoundTrack, LoadOutcome, QUERY_SOURCE, ResolveError, ResolvedTrack, TrackInfo, TrackRef,
+    FoundTrack, LoadOutcome, QUERY_SOURCE, ResolveError, ResolvedTrack, StreamSupport, TrackInfo,
+    TrackRef,
 };
 
 /// Version of the `encoded` form.
@@ -38,6 +44,9 @@ const URL_MARGIN: Duration = Duration::from_secs(30 * 60);
 /// How long search results are reused, e.g. while a user types into an autocomplete field.
 const KEEP_SEARCHES_FOR: Duration = Duration::from_secs(10 * 60);
 const CACHE_CAPACITY: usize = 256;
+/// A track streams until this long before its media URLs stop working, and then downloads what is
+/// left, which takes far less: a download runs many times as fast as playback.
+const STREAM_MARGIN: Duration = Duration::from_secs(10 * 60);
 
 /// How much of a client's tracks the engine holds: what a client sends with a track stays for
 /// as long as the track is queued or playing.
@@ -168,6 +177,7 @@ pub fn decode_track(encoded: &str) -> Result<Track, ApiError> {
         user_data: None,
         start_time: None,
         end_time: None,
+        prefer_stream: None,
     })
 }
 
@@ -179,6 +189,7 @@ pub fn to_track(found: FoundTrack) -> Track {
         user_data: None,
         start_time: None,
         end_time: None,
+        prefer_stream: None,
     }
 }
 
@@ -218,6 +229,7 @@ pub struct Loaded {
     pub producer: Arc<dyn Producer>,
     /// When its media URLs stop working, if known.
     pub valid_until: Option<SystemTime>,
+    pub streaming: StreamSupport,
 }
 
 impl From<ResolvedTrack> for Loaded {
@@ -226,6 +238,7 @@ impl From<ResolvedTrack> for Loaded {
             track: to_track(resolved.track),
             producer: resolved.producer,
             valid_until: resolved.valid_until,
+            streaming: resolved.streaming,
         }
     }
 }
@@ -374,6 +387,34 @@ impl TrackCache {
     }
 }
 
+/// When a track whose media URLs work until `valid_until` stops streaming.
+fn stream_until(valid_until: SystemTime) -> Instant {
+    let left = valid_until
+        .duration_since(SystemTime::now())
+        .unwrap_or_default()
+        .saturating_sub(STREAM_MARGIN);
+    Instant::now() + left
+}
+
+/// Has `player`, which plays `loaded`, stream if its track prefers to and its media can, until
+/// shortly before its media URLs stop working; otherwise it downloads.
+pub fn fetch(loaded: &Loaded, player: &Player) {
+    let control = player.stream_control();
+    if !loaded.track.prefers_stream() {
+        control.download();
+        return;
+    }
+    let check = match &loaded.streaming {
+        StreamSupport::Yes => None,
+        StreamSupport::No => return,
+        StreamSupport::Assumed(check) => Some(Arc::clone(check)),
+    };
+    let until = loaded.valid_until.map(stream_until);
+    if control.stream(until, check) {
+        tracing::debug!(title = %loaded.track.info.title, "the track streams");
+    }
+}
+
 /// How long a resolved track whose media URLs work `valid_until` is reused, from `now`: until
 /// shortly before they stop, for at most [`KEEP_RESOLVED_FOR`]. `None` if that is too soon.
 fn reuse_for(valid_until: Option<SystemTime>, now: SystemTime) -> Option<Duration> {
@@ -393,6 +434,9 @@ fn reuse_for(valid_until: Option<SystemTime>, now: SystemTime) -> Option<Duratio
 pub fn for_selector(mut loaded: Loaded, selector: &TrackSelector) -> Result<Loaded, ApiError> {
     loaded.track.user_data = selector.user_data().cloned();
     loaded.track = selector.times().apply(loaded.track)?;
+    loaded
+        .track
+        .set_prefers_stream(selector.first_prefers_stream());
     Ok(loaded)
 }
 
@@ -489,6 +533,7 @@ mod tests {
             user_data,
             start_time: None,
             end_time: None,
+            prefer_stream: None,
         };
         let query = |query: &str, user_data: Option<Value>| TrackSelector::Query {
             query: query.to_owned(),
@@ -496,6 +541,8 @@ mod tests {
             user_data,
             start_time: None,
             end_time: None,
+            prefer_stream: None,
+            items: None,
         };
         let data = serde_json::json!({ "requester": "1234" });
         assert_eq!(json_bytes(&data), r#"{"requester":"1234"}"#.len());
@@ -527,6 +574,68 @@ mod tests {
         assert_eq!(bare, track.encoded.len());
         track.user_data = Some(data);
         assert_eq!(TrackLimits::weigh(&track), bare + 20);
+    }
+
+    #[tokio::test]
+    async fn tracks_stream_if_they_prefer_to_and_their_media_can() {
+        use entroximer_core::player::PlayerConfig;
+        use entroximer_core::producer::ffmpeg::FfmpegProducer;
+        use entroximer_core::timeline::SeekCheck;
+
+        let streams = |prefers: bool, streaming: StreamSupport, valid_until| {
+            let producer: Arc<dyn Producer> =
+                Arc::new(FfmpegProducer::new("ffmpeg", "/nonexistent.webm"));
+            let mut track = to_track(found());
+            track.set_prefers_stream(prefers);
+            let loaded = Loaded {
+                track,
+                producer: Arc::clone(&producer),
+                valid_until,
+                streaming,
+            };
+            let player = Player::new(
+                tokio::runtime::Handle::current(),
+                producer,
+                PlayerConfig::default(),
+                None,
+            );
+            fetch(&loaded, &player);
+            player.is_streaming()
+        };
+        let in_hours = Some(SystemTime::now() + Duration::from_secs(6 * 3600));
+        assert!(streams(true, StreamSupport::Yes, in_hours));
+        assert!(streams(true, StreamSupport::assumed(), None));
+        assert!(
+            !streams(false, StreamSupport::Yes, None),
+            "it prefers not to"
+        );
+        assert!(!streams(true, StreamSupport::No, None));
+        let found_out = Arc::new(SeekCheck::new());
+        let tl = entroximer_core::timeline::Timeline::new(Default::default());
+        tl.set_fetch_limit(Some(entroximer_core::timeline::FetchLimit {
+            ahead: 30 * 48_000,
+            until: None,
+            check: Some(Arc::clone(&found_out)),
+        }));
+        let p = tl.register_producer(Some(60 * 48_000));
+        let packet = entroximer_core::timeline::Packet {
+            pts: 0,
+            dur: 960,
+            trim_start: 0,
+            trim_end: 0,
+            data: bytes::Bytes::from_static(&[0; 10]),
+        };
+        tl.push(p, packet);
+        assert_eq!(found_out.known(), Some(false));
+        assert!(
+            !streams(true, StreamSupport::Assumed(found_out), None),
+            "it was found not to"
+        );
+        let soon = Some(SystemTime::now() + Duration::from_secs(60));
+        assert!(
+            !streams(true, StreamSupport::Yes, soon),
+            "its URLs stop working too soon"
+        );
     }
 
     #[test]

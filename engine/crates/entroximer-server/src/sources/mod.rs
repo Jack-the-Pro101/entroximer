@@ -15,6 +15,7 @@ pub mod metadata;
 pub(crate) mod net;
 pub mod provider;
 pub mod spotify;
+pub mod streaming;
 pub mod upload;
 pub mod ytdlp;
 
@@ -29,6 +30,7 @@ pub use metadata::{PlaylistInfo, TrackInfo};
 pub use provider::{
     DEFAULT_SEARCH_LIMIT, MAX_SEARCH_RESULTS, ProviderDescriptor, SearchOutcome, Sources,
 };
+pub use streaming::StreamSupport;
 
 use crate::managed_ytdlp::InstallError;
 use crate::youtube::{SessionError, SignInUnavailable};
@@ -78,6 +80,8 @@ pub struct ResolvedTrack {
     /// When the media URLs it plays from stop working, if the source says so (YouTube's work
     /// for six hours, SoundCloud's for about two).
     pub valid_until: Option<SystemTime>,
+    /// Whether its media can stream rather than download whole.
+    pub streaming: StreamSupport,
 }
 
 impl std::fmt::Debug for ResolvedTrack {
@@ -85,6 +89,7 @@ impl std::fmt::Debug for ResolvedTrack {
         f.debug_struct("ResolvedTrack")
             .field("track", &self.track)
             .field("caps", &self.producer.caps())
+            .field("streaming", &self.streaming)
             .finish_non_exhaustive()
     }
 }

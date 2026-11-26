@@ -170,6 +170,8 @@ async fn a_query_loads_into_a_track_with_its_times() {
         user_data: None,
         start_time: Some(HALF),
         end_time: None,
+        prefer_stream: None,
+        items: None,
     };
     let item = h.node.queue_item(&selector).unwrap();
     assert_eq!(item.track.start_time, Some(HALF), "its stand-in shows them");
@@ -193,6 +195,8 @@ async fn a_query_whose_track_is_shorter_than_its_start_time_is_reported_and_remo
         user_data: None,
         start_time: Some(Millis(5000)),
         end_time: None,
+        prefer_stream: None,
+        items: None,
     };
     let item = h.node.queue_item(&selector).unwrap();
     h.names.insert(item.id.clone(), "a".into());
@@ -212,6 +216,7 @@ async fn times_the_track_cannot_play_are_refused() {
         user_data: None,
         start_time: Some(ONE_AND_A_HALF),
         end_time: Some(HALF),
+        prefer_stream: None,
     };
     let error = h.node.queue_item(&backwards).unwrap_err();
     assert_eq!(error.code, ErrorCode::BadRequest);
@@ -227,6 +232,7 @@ async fn times_the_track_cannot_play_are_refused() {
         user_data: None,
         start_time: Some(Millis(3000)),
         end_time: None,
+        prefer_stream: None,
     };
     let error = h.node.queue_item(&too_late).unwrap_err();
     assert!(

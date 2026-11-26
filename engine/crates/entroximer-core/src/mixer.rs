@@ -218,6 +218,14 @@ impl Mixer {
             .flat_map(|layer| layer.deck.players())
     }
 
+    /// [`Self::players`], to change, e.g. to [keep them up](Player::keep_up) while paused.
+    pub fn players_mut(&mut self) -> impl Iterator<Item = &mut Player> {
+        self.layers
+            .iter_mut()
+            .chain(&mut self.retiring)
+            .flat_map(|layer| layer.deck.players_mut())
+    }
+
     /// Every layer's events, in the order of the layers.
     pub fn drain_events(&mut self) -> Vec<DeckEvent> {
         let mut events = std::mem::take(&mut self.retired_events);

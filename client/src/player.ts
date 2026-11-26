@@ -29,6 +29,11 @@ export interface PlayOptions {
   endAt?: number | null;
   /** Only start the track if nothing is playing. */
   onlyIfIdle?: boolean;
+  /**
+   * Whether to stream the track where its source allows, rather than download it whole; true
+   * if absent (or the track's own).
+   */
+  preferStream?: boolean;
 }
 
 export interface VoiceClosedInfo {
@@ -199,7 +204,12 @@ export class Player extends Emitter<PlayerEvents> {
    */
   play(track: Playable, options: PlayOptions = {}): Promise<PlayerInfo> {
     return this.update({
-      track: selector(track, { userData: options.userData, startTime: options.startAt, endTime: options.endAt }),
+      track: selector(track, {
+        userData: options.userData,
+        startTime: options.startAt,
+        endTime: options.endAt,
+        preferStream: options.preferStream,
+      }),
       ...(options.onlyIfIdle === undefined ? {} : { onlyIfIdle: options.onlyIfIdle }),
     });
   }

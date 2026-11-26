@@ -53,7 +53,7 @@ const MAX_FAILURES: u32 = 5;
 /// Percent.
 const MAX_VOLUME: u16 = 1000;
 /// Items one queue may hold.
-const MAX_QUEUE_LENGTH: usize = 10_000;
+pub(crate) const MAX_QUEUE_LENGTH: usize = 10_000;
 /// The longest crossfade between queue tracks.
 const MAX_CROSSFADE: Millis = Millis(12_000);
 
@@ -555,17 +555,20 @@ impl GuildPlayer {
         self.sync_output();
     }
 
-    /// A deck track playing `loaded` from and to `times`.
+    /// A deck track playing `loaded` from and to `times`, streaming if its track prefers to
+    /// and its media can (see [`fetch`](super::tracks::fetch)).
     fn deck_track(&self, node: &Node, loaded: Loaded, times: Times) -> DeckTrack {
+        let player = Player::new(
+            Handle::current(),
+            Arc::clone(&loaded.producer),
+            node.ctx.player_config(),
+            times.start_ticks(),
+        );
+        super::tracks::fetch(&loaded, &player);
         DeckTrack {
             id: self.next_track.fetch_add(1, Ordering::Relaxed),
             length: loaded.track.info.length.map(Millis::to_ticks),
-            player: Player::new(
-                Handle::current(),
-                loaded.producer,
-                node.ctx.player_config(),
-                times.start_ticks(),
-            ),
+            player,
             start: times.start_ticks().unwrap_or(0),
             end_at: times.end_ticks(),
         }
@@ -759,8 +762,13 @@ async fn preload_ticks(player: Weak<GuildPlayer>) {
         }
         player.sync_output();
         // removed layers that have faded out are freed here, with the mixer unlocked again,
-        // rather than by the audio thread
-        let retired = player.mixer().take_retired();
+        // rather than by the audio thread; and paused tracks whose streaming lapsed download
+        // the rest while their source still serves it
+        let retired = {
+            let mut mixer = player.mixer();
+            mixer.players_mut().for_each(Player::keep_up);
+            mixer.take_retired()
+        };
         drop(retired);
     }
 }

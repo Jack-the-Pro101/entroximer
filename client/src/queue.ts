@@ -10,7 +10,7 @@ import type { Repeat } from "./generated/Repeat.js";
 import type { Track } from "./generated/Track.js";
 import type { JsonValue } from "./generated/serde_json/JsonValue.js";
 import { selector } from "./tracks.js";
-import type { Playable } from "./tracks.js";
+import type { Playable, TrackItemOptions } from "./tracks.js";
 import { whole } from "./units.js";
 
 /** Items one `queue.get` fetches while syncing. */
@@ -48,6 +48,17 @@ export interface AddOptions {
   startTime?: number | null;
   /** Where they stop, in milliseconds, in place of their links' or their own; `null` plays them to the end. */
   endTime?: number | null;
+  /**
+   * Whether to stream the tracks where their source allows, rather than download them whole;
+   * true if absent (or a track's own). Applies to every track given and every track a query finds.
+   */
+  preferStream?: boolean;
+  /**
+   * For queries: options of single tracks each finds, by their index among them (0 is the first,
+   * the one a playlist starts from), e.g. `[{ index: 2, startTime: 30_000 }]`. Applies to every
+   * query given.
+   */
+  items?: readonly TrackItemOptions[];
 }
 
 /** What took the place of a loading item. */
@@ -134,6 +145,8 @@ export class Queue extends Emitter<QueueEvents> {
           startIndex: options.startIndex,
           startTime: options.startTime,
           endTime: options.endTime,
+          preferStream: options.preferStream,
+          items: options.items,
         }),
       ),
       ...(options.index === undefined ? {} : { index: options.index }),

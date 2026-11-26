@@ -139,8 +139,10 @@ async fn a_queue_layer_opens_only_the_clip_after_the_playing_one() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stalled_clip_fails_so_that_the_ones_after_it_play() {
     let mut h = Harness::build(Duration::from_secs(1), Duration::from_millis(100)).await;
+    let track = h.tones(&["stalled"]).await.remove(0);
     let stalled = Loaded {
-        track: h.tones(&["stalled"]).await.remove(0),
+        track,
+        streaming: crate::sources::StreamSupport::No,
         producer: Arc::new(ProcessProducer::new(ProducerCaps::default(), None, |_| {
             (ProcessSpec::new("sleep").arg("30"), TimestampMode::Absolute)
         })),

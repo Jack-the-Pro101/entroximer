@@ -23,3 +23,30 @@ test("a start index goes with queries only", () => {
   const track = { encoded: "abc", info: {} as never };
   expect(selector(track, { startIndex: 3 })).toEqual({ encoded: "abc" });
 });
+
+test("selectors carry the stream preference and a query's item options", () => {
+  expect(selector("https://example.com/list", { preferStream: false })).toEqual({
+    query: "https://example.com/list",
+    preferStream: false,
+  });
+  // streaming is the default, so preferring it says nothing
+  expect(selector("ytsearch:x", { preferStream: true })).toEqual({ query: "ytsearch:x" });
+  expect(
+    selector("https://example.com/list", {
+      items: [{ index: 0, startTime: 1_000.4 }, { index: 2.2, preferStream: false, endTime: 5_000 }],
+    }),
+  ).toEqual({
+    query: "https://example.com/list",
+    items: [
+      { index: 0, startTime: 1_000 },
+      { index: 2, endTime: 5_000, preferStream: false },
+    ],
+  });
+  const track = {
+    encoded: "abc",
+    info: {} as never,
+    preferStream: false,
+  };
+  expect(selector(track)).toEqual({ encoded: "abc", preferStream: false });
+  expect(selector(track, { preferStream: true, items: [{ index: 0 }] })).toEqual({ encoded: "abc" });
+});

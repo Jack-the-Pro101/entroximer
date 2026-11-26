@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use ts_rs::TS;
 
 use super::tracks::TrackLimits;
-use crate::api::protocol::{Millis, Track};
+use crate::api::protocol::{ItemOptions, Millis, Track};
 use crate::sources::PlaylistInfo;
 
 /// A track in the queue, or playing. Its id stays the same while it moves around.
@@ -37,6 +37,28 @@ pub struct Pending {
     /// Loads at once, as `tracks.load` would, rather than in queue order: a client is waiting
     /// for it, e.g. a bot's `/play`.
     pub now: bool,
+    /// Whether the tracks it finds prefer to stream, unless `items` say otherwise. (The first
+    /// one's preference and times are the item's own track's.)
+    pub prefer_stream: bool,
+    /// Options of the tracks after the first that it finds, by their index among them.
+    pub items: Vec<ItemOptions>,
+}
+
+impl Pending {
+    pub fn new(query: String, start_index: Option<usize>) -> Self {
+        Self {
+            query,
+            start_index,
+            now: false,
+            prefer_stream: true,
+            items: Vec::new(),
+        }
+    }
+
+    /// What it holds besides its item's track, for [`QueueItem::bytes`].
+    fn bytes(&self) -> usize {
+        self.query.len() + self.items.len() * std::mem::size_of::<ItemOptions>()
+    }
 }
 
 impl QueueItem {
@@ -66,9 +88,9 @@ impl QueueItem {
     }
 
     /// What the item counts for against a queue's size: its track (see [`TrackLimits::weigh`])
-    /// and the query it is still to load.
+    /// and the query it is still to load, with its options.
     pub fn bytes(&self) -> usize {
-        TrackLimits::weigh(&self.track) + self.pending().map_or(0, |pending| pending.query.len())
+        TrackLimits::weigh(&self.track) + self.pending().map_or(0, Pending::bytes)
     }
 }
 
@@ -370,6 +392,7 @@ mod tests {
                 user_data: None,
                 start_time: None,
                 end_time: None,
+                prefer_stream: None,
             },
         }
     }
@@ -390,11 +413,7 @@ mod tests {
             item
         };
         let loading = QueueItem {
-            pending: Some(Box::new(Pending {
-                query: "ytsearch:something".into(),
-                start_index: None,
-                now: false,
-            })),
+            pending: Some(Box::new(Pending::new("ytsearch:something".into(), None))),
             ..item("query")
         };
         assert_eq!(item("abc").bytes(), 3, "its `encoded` form");
@@ -528,11 +547,7 @@ mod tests {
         let mut queue = Queue::default();
         let loading = QueueItem {
             id: "q".into(),
-            pending: Some(Box::new(Pending {
-                query: "ytsearch:x".into(),
-                start_index: None,
-                now: false,
-            })),
+            pending: Some(Box::new(Pending::new("ytsearch:x".into(), None))),
             ..item("q")
         };
         queue.add(vec![item("a"), loading, item("b")], None);
@@ -554,11 +569,7 @@ mod tests {
     #[test]
     fn items_tell_clients_whether_they_are_loading() {
         let mut loading = item("q");
-        loading.pending = Some(Box::new(Pending {
-            query: "x".into(),
-            start_index: Some(3),
-            now: false,
-        }));
+        loading.pending = Some(Box::new(Pending::new("x".into(), Some(3))));
         let json = serde_json::to_value(&loading).unwrap();
         assert_eq!(json["loading"], true);
         assert_eq!(serde_json::to_value(item("a")).unwrap()["loading"], false);

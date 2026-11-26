@@ -20,7 +20,8 @@ use reqwest::Url;
 use super::direct::{describe_file, descriptor, title_from};
 use super::provider::{Provider, ProviderDescriptor};
 use super::{
-    FoundTrack, Listing, LoadOutcome, ResolveError, ResolvedTrack, TrackInfo, TrackRef, artwork,
+    FoundTrack, Listing, LoadOutcome, ResolveError, ResolvedTrack, StreamSupport, TrackInfo,
+    TrackRef, artwork,
 };
 use crate::api::protocol::Millis;
 use crate::config::{MediaContext, SourcesConfig};
@@ -112,6 +113,8 @@ impl LocalProvider {
             track: found_track(&file, &facts),
             producer: Arc::new(FileProducer { path: file }),
             valid_until: None,
+            // read front to back, which is quick from the engine's own disk
+            streaming: StreamSupport::No,
         })
     }
 

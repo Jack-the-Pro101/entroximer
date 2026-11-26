@@ -16,7 +16,7 @@ export type { AddOptions, LoadedItems } from "./queue.js";
 export { parseQueries } from "./lists.js";
 export { parseDuration, parseLinkTimes } from "./times.js";
 export type { LinkTimes } from "./times.js";
-export type { Playable } from "./tracks.js";
+export type { Playable, TrackItemOptions } from "./tracks.js";
 export { Connection, PROTOCOL_VERSION } from "./connection.js";
 export type {
   ConnectionOptions,
@@ -44,6 +44,7 @@ export type * from "./generated/Endpoint.js";
 export type * from "./generated/ErrorCode.js";
 export type * from "./generated/Event.js";
 export type * from "./generated/GraphSpec.js";
+export type * from "./generated/ItemOptions.js";
 export type * from "./generated/LayerInfo.js";
 export type * from "./generated/LayerUpdate.js";
 export type * from "./generated/LoadResult.js";

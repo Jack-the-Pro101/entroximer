@@ -37,6 +37,13 @@
 //! to an end time) can be *parked* to play that again later, e.g. the next time a repeated queue
 //! comes round: its downloads stop, it leaves the shared budget and, while nobody reads it, holds
 //! nothing in RAM but its block index.
+//!
+//! A timeline whose media *streams* has a [`FetchLimit`]: a producer that gets that far ahead of
+//! every reader is stopped, which leaves its range truncated, and whoever plays the timeline opens
+//! a producer for what follows as playback nears it. Without one, producers download as far as
+//! the caps let them. A streaming timeline checks that its producers start where they are opened
+//! (a server that ignores range requests sends the media from its beginning): one that starts far
+//! before ends the streaming, and goes on as a download. A [`SeekCheck`] keeps that verdict.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
@@ -45,7 +52,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
@@ -226,6 +233,54 @@ impl Default for SpillConfig {
             max_bytes: 1 << 30,
             segment_bytes: 8 << 20,
         }
+    }
+}
+
+/// How far ahead of its readers a streaming timeline's media is fetched; see
+/// [`Timeline::set_fetch_limit`].
+#[derive(Clone, Debug)]
+pub struct FetchLimit {
+    /// A producer stops once it is this far ahead of every reader.
+    pub ahead: Ticks,
+    /// The limit lapses then, e.g. a while before the source's media URLs stop working, so that
+    /// what is left downloads while they still do.
+    pub until: Option<Instant>,
+    /// Where to keep whether the source starts where it is opened, once a producer opened far
+    /// into the media has told.
+    pub check: Option<Arc<SeekCheck>>,
+}
+
+/// Whether a source starts its media where it is opened, which streaming takes; known once a
+/// streaming timeline has opened it far into the media. Kept with whatever plays the source
+/// again, so that a source found not to stream downloads from then on.
+#[derive(Debug, Default)]
+pub struct SeekCheck(OnceLock<bool>);
+
+impl SeekCheck {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `None` until a timeline found out.
+    pub fn known(&self) -> Option<bool> {
+        self.0.get().copied()
+    }
+}
+
+/// Producers opened this far into the media tell whether their source starts where it is opened.
+/// Streaming opens the second one [`PlayerConfig::stream_ahead`] in, so a buffer shorter than
+/// this leaves streaming a source that ignores ranges until a later download.
+///
+/// [`PlayerConfig::stream_ahead`]: crate::player::PlayerConfig::stream_ahead
+pub const JUDGED_FROM: Ticks = 45 * TICKS_PER_SECOND;
+/// A producer whose first packet comes this much before where it was opened started elsewhere:
+/// a source that seeks starts at most a keyframe, cluster or HLS segment before, and one that
+/// does not at the beginning.
+const SEEK_MISS: Ticks = 30 * TICKS_PER_SECOND;
+
+impl FetchLimit {
+    fn applies(&self, now: Instant) -> bool {
+        self.until.is_none_or(|until| now < until)
     }
 }
 
@@ -424,6 +479,8 @@ struct Inner {
     unwritten: Vec<Unwritten>,
     /// Kept for playing later; see [`Timeline::park`].
     parked: bool,
+    /// Set while the media streams; see [`Timeline::set_fetch_limit`].
+    fetch_limit: Option<FetchLimit>,
     /// See [`TimelineStats::disk_lookups`].
     disk_lookups: u64,
 }
@@ -485,6 +542,7 @@ impl Timeline {
                 failure: None,
                 unwritten: Vec::new(),
                 parked: false,
+                fetch_limit: None,
                 disk_lookups: 0,
             }),
             changed: Condvar::new(),
@@ -538,13 +596,24 @@ impl Timeline {
     }
 
     /// Adds a packet, blocking while the cache is full and this packet would be the first thing
-    /// evicted (backpressure).
+    /// evicted (backpressure). A packet past the [fetch limit](Self::set_fetch_limit) stops its
+    /// producer instead.
     pub fn push(&self, producer: ProducerId, pkt: Packet) -> PushResult {
         let mut g = self.lock();
         loop {
             match g.producers.get(&producer) {
                 Some(p) if !p.cancelled => {}
                 _ => return PushResult::Stop,
+            }
+            if g.beyond_fetch_limit(&pkt) {
+                // its range ends here, and what follows is fetched as playback nears it
+                tracing::debug!(producer, pts = pkt.pts, "producer reached the fetch limit");
+                g.cancel(producer);
+                let unwritten = std::mem::take(&mut g.unwritten);
+                drop(g);
+                self.changed.notify_all();
+                self.write(unwritten);
+                return PushResult::Stop;
             }
             if !g.must_wait_for_space(&pkt) {
                 break;
@@ -811,6 +880,41 @@ impl Timeline {
         Some(bytes)
     }
 
+    /// Streams the media (`Some`): producers stop once they get `limit.ahead` past every reader,
+    /// until `limit.until`. Or downloads it (`None`): producers go on as far as the caps let them.
+    /// Only for media whose producers can be opened anywhere, since what follows a stopped one is
+    /// fetched by opening another there.
+    pub fn set_fetch_limit(&self, limit: Option<FetchLimit>) {
+        self.lock().fetch_limit = limit;
+        // producers waiting for space may now be past the limit
+        self.changed.notify_all();
+    }
+
+    pub fn fetch_limit(&self) -> Option<FetchLimit> {
+        self.lock().fetch_limit.clone()
+    }
+
+    /// Whether a fetch limit applies now.
+    pub fn is_streaming(&self) -> bool {
+        self.lock()
+            .fetch_limit
+            .as_ref()
+            .is_some_and(|limit| limit.applies(Instant::now()))
+    }
+
+    /// Clears a fetch limit whose time is up at `now`; returns whether it did.
+    pub fn lapse_fetch_limit(&self, now: Instant) -> bool {
+        let mut g = self.lock();
+        let lapsed = g
+            .fetch_limit
+            .as_ref()
+            .is_some_and(|limit| !limit.applies(now));
+        if lapsed {
+            g.fetch_limit = None;
+        }
+        lapsed
+    }
+
     /// The most recent producer failure, if any, which is cleared by this call.
     pub fn take_failure(&self) -> Option<MediaError> {
         self.lock().failure.take()
@@ -1047,6 +1151,47 @@ impl Inner {
         w.filter(|&w| w > 0)
     }
 
+    /// While streaming: whether a producer opened at `requested`, whose first packet is at
+    /// `first`, started where it was opened. If it did not, the media downloads from here on.
+    fn check_seek(&mut self, requested: Ticks, first: Ticks) {
+        let Some(limit) = &self.fetch_limit else {
+            return;
+        };
+        if requested < JUDGED_FROM {
+            return;
+        }
+        let seeks = first >= requested - SEEK_MISS;
+        if let Some(check) = &limit.check {
+            let _ = check.0.set(seeks);
+        }
+        if !seeks {
+            tracing::info!(
+                requested,
+                first,
+                "the source does not start where it is opened; downloading instead of streaming"
+            );
+            self.fetch_limit = None;
+        }
+    }
+
+    /// Whether `pkt` is farther than the fetch limit ahead of every reader (of the start of the
+    /// media, with none).
+    fn beyond_fetch_limit(&self, pkt: &Packet) -> bool {
+        let Some(limit) = self
+            .fetch_limit
+            .as_ref()
+            .filter(|l| l.applies(Instant::now()))
+        else {
+            return false;
+        };
+        let beyond = |playhead: Ticks| pkt.pts > playhead.saturating_add(limit.ahead);
+        if self.readers.is_empty() {
+            beyond(0)
+        } else {
+            self.readers.iter().all(|r| beyond(r.playhead))
+        }
+    }
+
     fn must_wait_for_space(&self, pkt: &Packet) -> bool {
         if !self.over_cap(pkt.data.len()) {
             return false;
@@ -1081,8 +1226,13 @@ impl Inner {
             .producers
             .get_mut(&producer)
             .expect("checked by caller");
+        let first = p.first.is_none();
         p.first.get_or_insert_with(|| (Instant::now(), pkt.pts));
         p.frontier = p.frontier.max(pkt.end());
+        let requested = p.requested_start;
+        if first {
+            self.check_seek(requested, pkt.pts);
+        }
         let tol = tolerance(pkt.dur);
 
         let idx = match self.filled_by(producer) {
@@ -2032,6 +2182,92 @@ mod tests {
         tl.cancel(p);
         assert!(matches!(worker.join().unwrap(), PushResult::Stop));
         assert!(tl.stats().disk_bytes <= seg * 6);
+    }
+
+    #[test]
+    fn producers_stop_at_the_fetch_limit_until_it_lapses() {
+        let seconds = |s: i64| s * TICKS_PER_SECOND;
+        let tl = Timeline::new(memory_only());
+        let reader = tl.add_reader(0);
+        let limit = |until| FetchLimit {
+            ahead: seconds(10),
+            until,
+            check: None,
+        };
+        tl.set_fetch_limit(Some(limit(None)));
+        let p = tl.register_producer(None);
+        assert!(matches!(fill(&tl, p, 0..packets_in(60)), PushResult::Stop));
+        let (_, end, state) = tl.range_at(0).unwrap();
+        assert_eq!(state, RangeState::Truncated);
+        assert_eq!(end, seconds(10) + PKT, "it stops just past the limit");
+
+        // the producer for what follows goes on from there, as far past the moved playhead
+        tl.set_playhead(reader, seconds(5));
+        let q = tl.register_producer(Some(end));
+        assert!(matches!(
+            fill(&tl, q, end / PKT..packets_in(60)),
+            PushResult::Stop
+        ));
+        let (_, end, _) = tl.range_at(0).unwrap();
+        assert_eq!(tl.buffered().len(), 1, "it continues the range");
+        assert_eq!(end, seconds(15) + PKT);
+
+        // what any reader is near is fetched
+        let other = tl.add_reader(seconds(30));
+        let r = tl.register_producer(Some(seconds(30)));
+        fill(&tl, r, packets_in(30)..packets_in(60));
+        assert_eq!(tl.buffered()[1], (seconds(30), seconds(40) + PKT));
+        tl.remove_reader(other);
+
+        // once the limit lapses, nothing stops producers
+        let now = Instant::now();
+        tl.set_fetch_limit(Some(limit(Some(now + Duration::from_secs(60)))));
+        assert!(!tl.lapse_fetch_limit(now), "not yet");
+        tl.set_fetch_limit(Some(limit(Some(now))));
+        let s = tl.register_producer(Some(end));
+        assert!(matches!(
+            fill(&tl, s, end / PKT..packets_in(25)),
+            PushResult::Continue
+        ));
+        assert!(tl.lapse_fetch_limit(now));
+        assert!(tl.fetch_limit().is_none());
+    }
+
+    #[test]
+    fn a_stream_whose_source_starts_elsewhere_downloads() {
+        let seconds = |s: i64| s * TICKS_PER_SECOND;
+        let streaming = |check: &Arc<SeekCheck>| {
+            let tl = Timeline::new(memory_only());
+            tl.add_reader(0);
+            tl.set_fetch_limit(Some(FetchLimit {
+                ahead: seconds(60),
+                until: None,
+                check: Some(Arc::clone(check)),
+            }));
+            let p = tl.register_producer(None);
+            fill(&tl, p, 0..packets_in(90));
+            tl
+        };
+
+        // opened where the first one stopped, it starts a segment before: it seeks
+        let check = Arc::new(SeekCheck::new());
+        let tl = streaming(&check);
+        let q = tl.register_producer(Some(seconds(60)));
+        fill(&tl, q, packets_in(50)..packets_in(61));
+        assert_eq!(check.known(), Some(true));
+        assert!(tl.fetch_limit().is_some());
+
+        // a source that starts from the beginning wherever it is opened goes on to the end
+        let check = Arc::new(SeekCheck::new());
+        let tl = streaming(&check);
+        let q = tl.register_producer(Some(seconds(60)));
+        assert!(matches!(
+            fill(&tl, q, 0..packets_in(150)),
+            PushResult::Continue
+        ));
+        assert_eq!(check.known(), Some(false));
+        assert!(tl.fetch_limit().is_none());
+        assert_eq!(tl.buffered(), [(0, seconds(150))]);
     }
 
     #[test]

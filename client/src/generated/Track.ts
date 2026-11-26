@@ -16,4 +16,9 @@ startTime?: Millis,
 /**
  * Where the track stops, as the client asked; absent for its end.
  */
-endTime?: Millis, };
+endTime?: Millis, 
+/**
+ * `false` if the client asked for the track to download rather than stream; absent (it
+ * streams where its source allows) otherwise.
+ */
+preferStream?: boolean, };

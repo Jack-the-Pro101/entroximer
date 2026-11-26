@@ -13,7 +13,10 @@ use futures_util::future::BoxFuture;
 use reqwest::Url;
 
 use super::provider::{Provider, ProviderDescriptor};
-use super::{FoundTrack, Listing, LoadOutcome, ResolveError, ResolvedTrack, TrackInfo, TrackRef};
+use super::{
+    FoundTrack, Listing, LoadOutcome, ResolveError, ResolvedTrack, StreamSupport, TrackInfo,
+    TrackRef,
+};
 use crate::api::protocol::Millis;
 use crate::config::MediaContext;
 use crate::uploads::{Lease, UploadFile, UploadStore};
@@ -50,6 +53,8 @@ impl UploadProvider {
             track: found_track(&lease),
             producer: Arc::new(UploadProducer(lease)),
             valid_until: None,
+            // read front to back, which is quick from the engine's own disk
+            streaming: StreamSupport::No,
         })
     }
 }

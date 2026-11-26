@@ -53,7 +53,7 @@ change.
 | Method | Does |
 |---|---|
 | `connect(channelId)` | Joins (or moves to) a voice channel through the gateway |
-| `play(track, { startAt, endAt, userData, onlyIfIdle })` | Plays a track now, in place of the current one; the queue goes on afterwards. `track` is a loaded `Track` or a URL/search to load; `startAt` and `endAt` replace the link's or the track's own times (see [Start and end times](#start-and-end-times)) |
+| `play(track, { startAt, endAt, userData, onlyIfIdle, preferStream })` | Plays a track now, in place of the current one; the queue goes on afterwards. `track` is a loaded `Track` or a URL/search to load; `startAt` and `endAt` replace the link's or the track's own times (see [Start and end times](#start-and-end-times)); `preferStream: false` downloads it whole instead of streaming it (see [Streaming](#streaming)) |
 | `skip(toItem?)` | Plays the queue's next item (or `toItem`, dropping the ones before it); stops if the queue is empty |
 | `seek(ms)`, `pause()`, `resume()` | Control playback |
 | `stop()` | Stops playback; the queue waits until something plays again |
@@ -128,7 +128,7 @@ await sfx.play("https://example.com/rain.ogg", { loop: true, fadeIn: 2_000 });
 
 | Method | Does |
 |---|---|
-| `play(track, { clipId, volume, startAt, endAt, fadeIn, fadeOut, loop, userData })` | Plays a sound on the layer; resolves with its `ClipInfo` (`playing`, or `waiting` its turn) |
+| `play(track, { clipId, volume, startAt, endAt, fadeIn, fadeOut, loop, userData, preferStream })` | Plays a sound on the layer; resolves with its `ClipInfo` (`playing`, or `waiting` its turn) |
 | `stop(clipId?, fadeOut?)` | Stops a clip, or every clip of the layer, waiting ones too |
 | `configure(changes)` | Several changes in one request: `volume`, `clipping`, `graph` or `preset`, `paused`, `mode`, `maxClips`, `duck` |
 | `setVolume(percent, { clipping? })`, `setClipping(clipping)`, `setGraph(graph)`, `setPreset(name, params?)`, `pause()`, `resume()` | As for the player, for this layer alone |
@@ -172,7 +172,7 @@ other without a gap.
 
 | Method | Does |
 |---|---|
-| `add(tracks, { index, userData, startIndex, startTime, endTime })` | Adds loaded tracks, or queries, which load in the background: a search adds its first result, a playlist link its tracks (from the one at `startIndex`, counted from 0, if given). Each plays from its `startTime` to its `endTime`: the options', else its link's or its own (see [Start and end times](#start-and-end-times)) |
+| `add(tracks, { index, userData, startIndex, startTime, endTime, preferStream, items })` | Adds loaded tracks, or queries, which load in the background: a search adds its first result, a playlist link its tracks (from the one at `startIndex`, counted from 0, if given). Each plays from its `startTime` to its `endTime`: the options', else its link's or its own (see [Start and end times](#start-and-end-times)). `items` set a query's single tracks' times and `preferStream` by their index (see [Options of a playlist's tracks](#options-of-a-playlists-tracks)) |
 | `whenLoaded(id)` | Resolves once a loading item has loaded, with the items in its place (and the `playlist` they came from); rejects with its error |
 | `remove(...ids)`, `move(id, index)`, `clear()`, `shuffle()` | Edit the queue |
 | `setRepeat("off" \| "track" \| "queue")` | Repeat the current track, or send finished tracks to the end |
@@ -239,6 +239,33 @@ With a crossfade, the next track's `trackStart` comes when the fade starts, righ
 current track's `trackEnd` (`finished`), so `player.track` shows the incoming track while the
 other fades out under it. A crossfade is no change to the queue's items, so it has no `change`
 event: `queue.crossfade` is what this client last set.
+
+### Options of a playlist's tracks
+
+A query's `startTime` and `endTime` are its first track's. `items` give any of the tracks it
+finds their own, by their index among them: 0 is the first, the one the playlist starts from.
+What an entry leaves out, the options give.
+
+```ts
+await player.queue.add(playlistLink, {
+  startIndex: 4,
+  items: [{ index: 0, startTime: 30_000 }, { index: 2, endTime: 60_000, preferStream: false }],
+});
+```
+
+A later track that cannot play its times (it is shorter than its `startTime`) fails when it
+comes up, with `trackError`, and the queue goes on.
+
+### Streaming
+
+Tracks stream unless they ask not to: the engine buffers each up to two minutes (by default) ahead of
+playback, from wherever playback is, and fetches more once a minute is left, rather than
+downloading it whole, where its source allows it (YouTube, SoundCloud and most links do; see the
+engine's
+[Streaming](../engine/README.md#streaming)). `preferStream: false` on `play`, `queue.add` (for
+every track it adds, unless `items` say otherwise) or `layer.play` downloads the track whole,
+as fast as the engine's cache allows; the track then carries `preferStream: false`, which it
+keeps when queued again.
 
 ## Connection
 

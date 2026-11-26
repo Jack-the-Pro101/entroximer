@@ -8,15 +8,19 @@
 //! back with `--load-info-json -` for every download, so a page is never extracted twice. The chosen audio format's protocol decides how its bytes arrive:
 //!
 //! - `https`: yt-dlp writes the file to stdout. Re-opening at an offset goes through ffmpeg,
-//!   which seeks the format's direct URL with range requests using the container index.
+//!   which seeks the format's direct URL with range requests using the container index. So the
+//!   track streams, if that URL answers range requests (see `streaming`): yt-dlp says so for
+//!   formats it downloads in chunks (`downloader_options.http_chunk_size`, which YouTube's have),
+//!   and any other is assumed to until streaming it finds out.
 //! - `sabr`: YouTube's server-driven streaming (yt-dlp PR #13515) cannot be written to stdout,
-//!   so yt-dlp writes files that are read while they grow. Seeking waits for the download. Its
+//!   so yt-dlp writes files that are read while they grow. Seeking waits for the download, and
+//!   the track downloads whole rather than streaming. Its
 //!   downloads extract the page again instead of reading the info JSON: mid-stream, the SABR
 //!   downloader fetches fresh PO tokens and reloads the stream through the extractor, which a
 //!   loaded info JSON cannot provide.
 //! - `m3u8`/`m3u8_native` (SoundCloud, live streams): ffmpeg plays the playlist, seeking by
-//!   segment unless it is live; yt-dlp's own stdout output would be MPEG-TS, which the demuxer
-//!   does not read.
+//!   segment unless it is live (so it streams); yt-dlp's own stdout output would be MPEG-TS, which
+//!   the demuxer does not read.
 
 use std::collections::HashMap;
 use std::io;
@@ -42,8 +46,8 @@ pub use failure::{Failure, Restriction, SESSION_ENDED_WARNING, classify};
 
 use super::provider::{MAX_SEARCH_RESULTS, Provider, ProviderDescriptor};
 use super::{
-    FoundTrack, Listing, LoadOutcome, PlaylistInfo, ResolveError, ResolvedTrack, artwork,
-    background, net,
+    FoundTrack, Listing, LoadOutcome, PlaylistInfo, ResolveError, ResolvedTrack, StreamSupport,
+    artwork, background, net,
 };
 use crate::config::MediaContext;
 use crate::youtube::{Session, SessionCopy, SignInUnavailable};
@@ -275,10 +279,12 @@ impl YtDlpProvider {
             entry.is_live(),
             await_url,
         );
+        let streaming = producer.streaming.clone();
         Ok(ResolvedTrack {
             track,
             producer: Arc::new(producer),
             valid_until,
+            streaming,
         })
     }
 }
@@ -642,9 +648,24 @@ struct Format {
     http_headers: HashMap<String, String>,
     /// When YouTube makes the URL available, in Unix seconds; see `activation`.
     available_at: Option<f64>,
+    downloader_options: Option<DownloaderOptions>,
+}
+
+/// How yt-dlp downloads a format, as its extractor tells it to.
+#[derive(Clone, Debug, Default, Deserialize)]
+struct DownloaderOptions {
+    /// Bytes per range request: set for formats whose servers answer them.
+    http_chunk_size: Option<u64>,
 }
 
 impl Format {
+    /// Whether yt-dlp knows the URL to answer range requests: it downloads the format in chunks.
+    fn answers_ranges(&self) -> bool {
+        self.downloader_options
+            .as_ref()
+            .is_some_and(|options| options.http_chunk_size.is_some())
+    }
+
     fn is_audio_only(&self) -> bool {
         self.vcodec.as_deref() == Some("none") && self.acodec.as_deref() != Some("none")
     }
@@ -712,6 +733,8 @@ struct YtDlpProducer {
     live: bool,
     /// Downloads wait for YouTube to accept the format's freshly issued URL.
     activation: Option<Arc<UrlActivation>>,
+    /// Whether the track streams; see `streaming`.
+    streaming: StreamSupport,
 }
 
 /// How a track was extracted, which its downloads keep to.
@@ -824,14 +847,17 @@ impl YtDlpProducer {
             .available_at
             .and_then(|at| Duration::try_from_secs_f64(at).ok())
             .map(|since_epoch| UNIX_EPOCH + since_epoch);
+        // the engine's own requests for the media go where its downloads do
+        let client = if through_youtube_proxy {
+            ctx.youtube.client()
+        } else if proxy.is_some() {
+            ctx.link_client()
+        } else {
+            net::client()
+        };
         let activation = direct.as_ref().filter(|_| await_url).map(|direct| {
-            let client = if through_youtube_proxy {
-                ctx.youtube.client().clone()
-            } else {
-                net::client().clone()
-            };
             Arc::new(UrlActivation::new(
-                client,
+                client.clone(),
                 direct.input.clone(),
                 direct.headers.clone(),
                 expected,
@@ -839,11 +865,20 @@ impl YtDlpProducer {
         });
         // live streams cannot seek; SABR has no URL to seek with
         let seek = direct.filter(|_| transport != Transport::GrowingFile && !live);
+        let streaming = match (&seek, transport) {
+            // by segment, or by range requests on a URL that yt-dlp knows to answer them
+            (Some(_), Transport::Hls) => StreamSupport::Yes,
+            (Some(_), _) if format.answers_ranges() => StreamSupport::Yes,
+            // or that streaming it finds out about
+            (Some(_), _) => StreamSupport::assumed(),
+            (None, _) => StreamSupport::No,
+        };
         Self {
             download,
             seek,
             live,
             activation,
+            streaming,
         }
     }
 }
@@ -1019,6 +1054,16 @@ mod tests {
         strip_available_at(&mut json);
         assert!(!json.to_string().contains("available_at"), "{json}");
         assert_eq!(json["formats"][0]["format_id"], "251");
+    }
+
+    #[test]
+    fn formats_yt_dlp_downloads_in_chunks_answer_ranges() {
+        let mut chunked = audio("251", "opus", 106.0, "https");
+        chunked["downloader_options"] = json!({ "http_chunk_size": 10_485_760 });
+        let chunked = media(json!([chunked])).best_audio().unwrap();
+        assert!(chunked.answers_ranges());
+        let plain = media(json!([audio("251", "opus", 106.0, "https")]));
+        assert!(!plain.best_audio().unwrap().answers_ranges());
     }
 
     #[test]

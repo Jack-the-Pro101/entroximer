@@ -687,11 +687,18 @@ impl GuildPlayer {
             max_producer_retries: 1,
             ..node.ctx.player_config()
         };
+        let player = Player::new(
+            Handle::current(),
+            Arc::clone(&loaded.producer),
+            config,
+            options.position,
+        );
+        crate::node::tracks::fetch(&loaded, &player);
         Clip {
             track: DeckTrack {
                 id: self.next_track.fetch_add(1, Ordering::Relaxed) | CLIP_ID,
                 length: loaded.track.info.length.map(Millis::to_ticks),
-                player: Player::new(Handle::current(), loaded.producer, config, options.position),
+                player,
                 start: options.position.unwrap_or(0),
                 end_at: options.end_at,
             },

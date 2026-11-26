@@ -7,22 +7,32 @@
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use entroximer_core::demux::inspect;
 use entroximer_core::error::display_chain;
-use entroximer_core::player::{Player, PlayerConfig, Status};
+use entroximer_core::player::{CoverageConfig, Player, PlayerConfig, Status};
 use entroximer_core::producer::file::FileProducer;
 use entroximer_core::producer::growing_file::GrowingFileProducer;
 use entroximer_core::producer::process::{ProcessProducer, ProcessSpec};
 use entroximer_core::producer::{Producer, ProducerCaps, TimestampMode};
-use entroximer_core::timeline::{SpillConfig, TICKS_PER_SECOND};
+use entroximer_core::timeline::{SeekCheck, SpillConfig, TICKS_PER_SECOND, Ticks};
 
 mod common;
 use common::{BLOCK_FRAMES, FIXTURE_SECONDS, assert_playing_second, at, fixture};
 
 /// ffmpeg streaming the fixture at real-time speed, like a network download would.
 fn throttled(time_seek: bool) -> impl Producer {
+    ffmpeg_source(time_seek, true, None)
+}
+
+/// ffmpeg reading the fixture as fast as it can from wherever it is opened, counting its opens.
+fn seekable(opens: &Arc<AtomicU32>) -> impl Producer {
+    ffmpeg_source(true, false, Some(Arc::clone(opens)))
+}
+
+fn ffmpeg_source(time_seek: bool, realtime: bool, opens: Option<Arc<AtomicU32>>) -> impl Producer {
     let input = fixture().to_string_lossy().into_owned();
     ProcessProducer::new(
         ProducerCaps {
@@ -31,8 +41,13 @@ fn throttled(time_seek: bool) -> impl Producer {
         },
         Some("mkv".into()),
         move |start| {
-            let mut spec =
-                ProcessSpec::new("ffmpeg").args(["-nostdin", "-loglevel", "error", "-re"]);
+            if let Some(opens) = &opens {
+                opens.fetch_add(1, Ordering::SeqCst);
+            }
+            let mut spec = ProcessSpec::new("ffmpeg").args(["-nostdin", "-loglevel", "error"]);
+            if realtime {
+                spec = spec.arg("-re");
+            }
             // `-ss 0` would drop the Opus pre-skip packet, which starts before zero
             if let Some(start) = start.filter(|&t| time_seek && t > 0) {
                 spec = spec
@@ -110,6 +125,22 @@ impl Harness {
                 Status::Buffering => self.player.wait_for_media(Duration::from_millis(50)),
                 Status::Ended => return frames,
             }
+        }
+    }
+
+    /// Waits until the download stops growing, e.g. at the fetch limit, and returns what is
+    /// buffered then.
+    fn wait_until_settled(&self) -> Vec<(Ticks, Ticks)> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut buffered = self.player.buffered();
+        loop {
+            std::thread::sleep(Duration::from_millis(300));
+            let now = self.player.buffered();
+            if now == buffered && !now.is_empty() {
+                return now;
+            }
+            buffered = now;
+            assert!(Instant::now() < deadline, "the download did not settle");
         }
     }
 
@@ -205,6 +236,144 @@ fn far_seek_reopens_a_time_seekable_source() {
         2,
         "expected the start and the re-opened range"
     );
+}
+
+/// Streams only this far ahead, refilling with 7.5 s left, so that the fixture takes a few
+/// requests.
+fn streaming_config() -> PlayerConfig {
+    PlayerConfig {
+        stream_ahead: Duration::from_secs(15),
+        coverage: CoverageConfig {
+            prefetch: Duration::from_secs(1),
+            ..CoverageConfig::default()
+        },
+        ..PlayerConfig::default()
+    }
+}
+
+#[test]
+fn streamed_media_is_fetched_only_ahead_of_playback() {
+    let opens = Arc::new(AtomicU32::new(0));
+    let mut h = Harness::with_config(seekable(&opens), streaming_config());
+    assert!(h.player.stream_control().stream(None, None));
+    assert!(h.player.is_streaming());
+
+    let buffered = h.wait_until_settled();
+    assert_eq!(buffered.len(), 1);
+    let ahead = buffered[0].1;
+    assert!(
+        (at(15.0)..at(16.0)).contains(&ahead),
+        "fetched up to {ahead}"
+    );
+    assert_eq!(h.player.media_end(), None);
+
+    // nothing more is fetched while more than the refill mark (7.5 s) is left
+    h.render(6.0);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    // below it, what follows is fetched long before playback runs out, and joins what is there
+    h.render(2.0);
+    let buffered = h.wait_until_settled();
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+    assert_eq!(buffered.len(), 1, "{buffered:?}");
+    assert!(
+        (at(22.5)..at(24.0)).contains(&buffered[0].1),
+        "fetched up to {}",
+        buffered[0].1
+    );
+
+    let audio = h.render(22.5);
+    assert_playing_second(&audio[at(7.3) as usize * 2..at(7.5) as usize * 2], 15.3);
+    assert_playing_second(&audio[at(22.3) as usize * 2..], 30.3);
+    let buffered = h.wait_until_settled();
+    assert_eq!(buffered.len(), 1, "{buffered:?}");
+    // between the marks: at least 7.5 s ahead of playback, at most 15 s
+    let ahead = buffered[0].1;
+    assert!(
+        (at(37.5)..at(46.5)).contains(&ahead),
+        "fetched up to {ahead}"
+    );
+    assert!(opens.load(Ordering::SeqCst) >= 3);
+
+    // and it plays to the end like downloaded media
+    let total = at(30.5) as usize + h.render_to_end();
+    let expected = (FIXTURE_SECONDS * TICKS_PER_SECOND) as usize;
+    assert!(
+        total.abs_diff(expected) < 960,
+        "rendered {total} frames, expected about {expected}"
+    );
+}
+
+#[test]
+fn a_stream_that_is_not_played_downloads_the_rest_once_streaming_lapses() {
+    let opens = Arc::new(AtomicU32::new(0));
+    let mut h = Harness::with_config(seekable(&opens), streaming_config());
+    let lapses = Instant::now() + Duration::from_secs(1);
+    assert!(h.player.stream_control().stream(Some(lapses), None));
+    h.wait_until_settled();
+    h.player.keep_up();
+    assert_eq!(opens.load(Ordering::SeqCst), 1, "it waits until it lapses");
+
+    std::thread::sleep(lapses.saturating_duration_since(Instant::now()));
+    assert!(!h.player.is_streaming());
+    assert_eq!(h.player.media_end(), None, "nothing fetches by itself");
+    h.player.keep_up();
+    h.wait_until_fully_buffered();
+    assert_eq!(h.player.buffered().len(), 1);
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+    // a stream for what is already over downloads
+    assert!(!h.player.stream_control().stream(Some(Instant::now()), None));
+    assert!(!h.player.is_streaming());
+}
+
+#[test]
+fn a_stream_whose_source_ignores_where_it_is_opened_downloads_instead() {
+    // claims to start anywhere, but always sends the media from its beginning, as a server
+    // that ignores range requests does
+    let path = fixture().to_string_lossy().into_owned();
+    let caps = ProducerCaps {
+        time_seek: true,
+        live: false,
+    };
+    let producer = ProcessProducer::new(caps, Some("webm".into()), move |_| {
+        (ProcessSpec::new("cat").arg(&path), TimestampMode::Absolute)
+    });
+    let cfg = PlayerConfig {
+        stream_ahead: Duration::from_secs(50),
+        ..PlayerConfig::default()
+    };
+    let mut h = Harness::with_config(producer, cfg);
+    let check = Arc::new(SeekCheck::new());
+    assert!(
+        h.player
+            .stream_control()
+            .stream(None, Some(Arc::clone(&check)))
+    );
+    h.wait_until_settled();
+    assert_eq!(check.known(), None);
+
+    // the producer for what follows starts from the beginning, and carries on to the end
+    let audio = h.render(45.5);
+    assert_playing_second(&audio[at(45.3) as usize * 2..], 45.3);
+    h.wait_until_fully_buffered();
+    assert_eq!(check.known(), Some(false));
+    assert!(!h.player.is_streaming());
+    assert_eq!(h.player.buffered().len(), 1);
+
+    // the source is known now: it downloads from the start next time
+    assert!(!h.player.stream_control().stream(None, Some(check)));
+}
+
+#[test]
+fn only_sources_that_can_start_anywhere_stream() {
+    let h = Harness::new(FileProducer {
+        path: fixture().to_owned(),
+    });
+    let control = h.player.stream_control();
+    assert!(!control.can_stream());
+    assert!(!control.stream(None, None));
+    assert!(!h.player.is_streaming());
 }
 
 #[test]

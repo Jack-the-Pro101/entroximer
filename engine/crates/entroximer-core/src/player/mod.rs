@@ -5,13 +5,21 @@
 //! it (wait for the download, or re-open the source closer to the position). Media that is only
 //! on disk is read back ahead of playback, off the thread that renders; right after a seek,
 //! rendering reads the block it lands in itself.
+//!
+//! A player downloads its media as fast as the cache allows, unless told to [stream] it. Then it
+//! buffers the way streaming players do, between two marks: each download fetches up to
+//! [`PlayerConfig::stream_ahead`] past the playhead and stops, and the next one starts once less
+//! than [`PlayerConfig::stream_refill`] is left, long before playback could run out. Streaming
+//! takes a source that can be opened anywhere ([`ProducerCaps::time_seek`]).
+//!
+//! [stream]: StreamControl::stream
 
 mod coverage;
 mod read_ahead;
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use symphonia::core::codecs::audio::AudioCodecParameters;
@@ -27,8 +35,8 @@ use crate::error::{MediaError, display_chain};
 use crate::producer::{Producer, ProducerCaps};
 use crate::resample::{ResampleError, Resampler};
 use crate::timeline::{
-    Lookup, Packet, Pending, RangeState, ReaderId, RetentionConfig, TICKS_PER_SECOND, Ticks,
-    Timeline, TimelineStats, ticks,
+    FetchLimit, Lookup, Packet, Pending, RangeState, ReaderId, RetentionConfig, SeekCheck,
+    TICKS_PER_SECOND, Ticks, Timeline, TimelineStats, ticks,
 };
 
 /// Output sample rate (Discord's).
@@ -51,6 +59,11 @@ pub struct PlayerConfig {
     pub max_producer_retries: u32,
     /// Wait before the first retry; doubled for each further one.
     pub retry_backoff: Duration,
+    /// How far past the playhead streamed media is fetched; see [`StreamControl::stream`].
+    pub stream_ahead: Duration,
+    /// A streaming player fetches what follows once less than this is left before playback
+    /// reaches it; at most half of `stream_ahead`, so that each request fetches something.
+    pub stream_refill: Duration,
 }
 
 impl Default for PlayerConfig {
@@ -60,6 +73,9 @@ impl Default for PlayerConfig {
             coverage: CoverageConfig::default(),
             max_producer_retries: 4,
             retry_backoff: Duration::from_millis(500),
+            // a request a minute or so, each starting with a minute still to play
+            stream_ahead: Duration::from_secs(120),
+            stream_refill: Duration::from_secs(60),
         }
     }
 }
@@ -216,6 +232,52 @@ impl std::fmt::Debug for Kept {
     }
 }
 
+/// Switches a player's media between streaming and downloading, from anywhere and at any time:
+/// e.g. once the source has said whether it can stream. It does not keep the media.
+#[derive(Clone, Debug)]
+pub struct StreamControl {
+    timeline: Weak<Timeline>,
+    /// How far ahead streamed media is fetched; `None` if the source cannot stream.
+    ahead: Option<Ticks>,
+}
+
+impl StreamControl {
+    /// Whether the source can stream: it can be opened anywhere, and is not live (a live source
+    /// delivers its media as it happens, and has nothing to fetch ahead).
+    pub fn can_stream(&self) -> bool {
+        self.ahead.is_some()
+    }
+
+    /// Streams the media from now until `until` (for good if `None`), then downloads what is
+    /// left. Returns whether it streams: not if the source cannot ([`Self::can_stream`]), or
+    /// `until` has passed. A source that turns out not to start where it is opened downloads
+    /// instead, which `check` keeps; see [`SeekCheck`].
+    pub fn stream(&self, until: Option<Instant>, check: Option<Arc<SeekCheck>>) -> bool {
+        let (Some(ahead), Some(timeline)) = (self.ahead, self.timeline.upgrade()) else {
+            return false;
+        };
+        if until.is_some_and(|until| until <= Instant::now())
+            || check.as_ref().and_then(|check| check.known()) == Some(false)
+        {
+            return false;
+        }
+        timeline.set_fetch_limit(Some(FetchLimit {
+            ahead,
+            until,
+            check,
+        }));
+        true
+    }
+
+    /// Downloads the media as fast as the cache allows, which is what players do unless told to
+    /// stream.
+    pub fn download(&self) {
+        if let Some(timeline) = self.timeline.upgrade() {
+            timeline.set_fetch_limit(None);
+        }
+    }
+}
+
 impl Player {
     /// Starts loading `source` at `start` (the beginning if `None`), using the runtime `rt`.
     pub fn new(
@@ -365,6 +427,46 @@ impl Player {
 
     pub fn caps(&self) -> ProducerCaps {
         self.caps
+    }
+
+    /// What switches this player's media between streaming and downloading. Players playing
+    /// the same media ([`Self::replay`], [`Self::from_kept`]) share it.
+    pub fn stream_control(&self) -> StreamControl {
+        let streams = self.caps.time_seek && !self.caps.live;
+        StreamControl {
+            timeline: Arc::downgrade(self.timeline()),
+            ahead: streams.then(|| ticks(self.cfg.stream_ahead)),
+        }
+    }
+
+    /// Whether the media streams, rather than downloading; see [`StreamControl::stream`].
+    pub fn is_streaming(&self) -> bool {
+        self.timeline().is_streaming()
+    }
+
+    /// For a player that is not being rendered, e.g. paused, and is to be called regularly: once
+    /// its streaming has lapsed (see [`StreamControl::stream`]), starts downloading what follows
+    /// the position, while the source still serves it. Playback would only fetch that as it
+    /// nears it, which a paused player does not.
+    pub fn keep_up(&mut self) {
+        if !self.timeline().lapse_fetch_limit(Instant::now()) || !self.caps.time_seek {
+            return;
+        }
+        let Some((_, end, RangeState::Truncated)) = self.timeline().range_at(self.cursor) else {
+            return;
+        };
+        if self.end_at.is_some_and(|end_at| end >= end_at)
+            || self.timeline().pending_at(end) != Some(Pending::Gap)
+        {
+            return;
+        }
+        self.producers.retain(|p| !p.is_finished());
+        let at = (end - ticks(self.cfg.coverage.reopen_lead)).max(0);
+        tracing::debug!(at, "streaming lapsed, downloading the rest");
+        self.apply(Coverage::Open {
+            at: Some(at),
+            exclusive: false,
+        });
     }
 
     /// Buffered `(start, end)` intervals.
@@ -580,6 +682,11 @@ impl Player {
     }
 
     /// Starts filling the gap after an interrupted range before playback reaches it.
+    /// See [`PlayerConfig::stream_refill`].
+    fn stream_refill(&self) -> Ticks {
+        ticks(self.cfg.stream_refill).min(ticks(self.cfg.stream_ahead) / 2)
+    }
+
     fn prefetch(&mut self) -> Result<(), PlaybackError> {
         if !self.caps.time_seek {
             return Ok(());
@@ -588,9 +695,15 @@ impl Player {
             return Ok(());
         };
         // playback stops before the gap
-        if end - self.cursor > ticks(self.cfg.coverage.prefetch)
-            || self.end_at.is_some_and(|end_at| end >= end_at)
-        {
+        if self.end_at.is_some_and(|end_at| end >= end_at) {
+            return Ok(());
+        }
+        // a stream refills long before it would run out; a download only fills the gap after an
+        // interruption (a seek) shortly before it is reached
+        let left = end - self.cursor;
+        let due = left <= ticks(self.cfg.coverage.prefetch)
+            || (left <= self.stream_refill() && self.timeline().is_streaming());
+        if !due {
             return Ok(());
         }
         match self.timeline().pending_at(end) {

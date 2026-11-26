@@ -115,7 +115,7 @@ order: the events a request causes always arrive before its response.
 | `player.get` / `player.destroy` | Reads a player, or stops it and leaves the voice channel |
 | `player.view` | The player's signal flow laid out for drawing, one node a row (`collapse` folds layers' graphs into one row each); see [Viewing the signal flow](#viewing-the-signal-flow) |
 | `queue.get` | A page of a player's queue |
-| `queue.add` | Adds tracks at an index and answers at once: encoded tracks as they are, queries (with an optional playlist `startIndex`) as loading items that load in the background; with nothing playing, the first item starts once it is ready. Each track can play only part of itself, from its `startTime` to its `endTime` (see [Start and end times](#start-and-end-times)) |
+| `queue.add` | Adds tracks at an index and answers at once: encoded tracks as they are, queries (with an optional playlist `startIndex`, and `items` giving single tracks they find their own options) as loading items that load in the background; with nothing playing, the first item starts once it is ready. Each track can play only part of itself, from its `startTime` to its `endTime` (see [Start and end times](#start-and-end-times)), and streams unless its `preferStream` is false (see [Streaming](#streaming)) |
 | `queue.remove` / `queue.move` / `queue.clear` / `queue.shuffle` | Edit the queue |
 | `queue.skip` | Plays the next item (or `toItem`), instantly if it is prepared |
 | `queue.configure` | Sets `repeat` (`off`, `track` or `queue`) and `crossfade` (ms, up to 12 000) |
@@ -466,6 +466,51 @@ The engine does not read times from links: what a parameter means depends on the
 clients do (the TypeScript client's `parseLinkTimes` reads YouTube's `?t=`, Twitch's, media
 fragments like `#t=90`, and so on, and sends them as `startTime` and `endTime`).
 
+### Options of a query's tracks
+
+A query's own `startTime` and `endTime` are its first track's. Its `items` give single tracks
+of what it finds their own options, by their index among them (0 is the first, the one a
+playlist starts from: its `startIndex`, else the one its link points at):
+
+```json
+{ "query": "https://www.youtube.com/playlist?list=...", "startIndex": 4,
+  "items": [{ "index": 0, "startTime": 30000 }, { "index": 2, "endTime": 60000, "preferStream": false }] }
+```
+
+An entry takes `startTime`, `endTime` and `preferStream`; what it leaves out, the query's own
+options give. An index may come once; entries past the tracks found are ignored. The first
+track's times are checked as a query's always are; the others' once they come up, since a
+playlist's listing does not always tell a track's length: one that cannot play its times then
+fails with `trackError` and is removed, and the queue goes on.
+
+### Streaming
+
+Every track selector takes `preferStream` (true unless given; for a query, it applies to every
+track it finds). A track that prefers to stream, and whose media allows it, buffers the way
+streaming players do: each download fetches up to two minutes past the playhead and stops, and
+the next one starts once only a minute of that is left, so a request fetches about a minute and
+playback always has a minute to spare (`ENTROXIMER_STREAM_AHEAD_SECS` and
+`ENTROXIMER_STREAM_REFILL_SECS` change the two marks). A track that does not, or whose media does not,
+downloads whole as fast as the cache allows, as every track used to. Streaming saves what a
+skipped or stopped track would have downloaded for nothing; downloading saves requests, and
+needs none once it has finished. The track shows `preferStream: false` when its client asked
+for a download.
+
+Streaming takes a source that can start anywhere, cheaply:
+
+- yes: YouTube `https` formats (yt-dlp downloads them in ranged chunks, which its info says),
+  HLS (SoundCloud, by segment), files on the engine's host played through ffmpeg, and `http`
+  links whose server answers the one-byte range request it is sent as it loads;
+- no: YouTube SABR (a file yt-dlp writes), files read directly (uploads, local files the engine
+  demuxes itself), live streams, and `http` links whose server ignores ranges;
+- assumed: other sites' `https` formats. The first download is the test, so it costs no request
+  of its own: if the one opened where it stopped starts from the beginning instead (its server
+  ignored the range), the track downloads from there on, and keeps that verdict while it is
+  cached. At worst, that downloads the first two minutes (`ENTROXIMER_STREAM_AHEAD_SECS`) twice.
+
+A track streams until ten minutes before its media URLs stop working (YouTube's work for six
+hours); then what is left downloads, even while it is paused.
+
 ### Loading queries
 
 `queue.add` does not wait for the queries it is given: each is queued at once as a *loading*
@@ -562,15 +607,17 @@ time in a per-track *timeline*, and all seeking happens there:
    two seconds at its measured speed.
 3. Anything farther is re-opened at that position when the source can seek by time (YouTube
    `https` formats, through ffmpeg range requests on the media URL). The ranges merge as they
-   meet, and gaps are filled ahead of playback.
+   meet, and gaps are filled ahead of playback. A streamed track is filled the same way as it
+   plays.
 4. Otherwise the download is waited for.
 
 ## Memory and disk
 
 Packets are stored in blocks of about a second, which spill to anonymous files in the cache
 directory as they complete. RAM only holds a window around the playhead plus an index of the
-blocks: about 3 MB for ten hours of audio, which is downloaded to disk as fast as the source
-allows (about 640 MB for ten hours of YouTube Opus). The window reaches
+blocks: about 3 MB for ten hours of audio, which is fetched up to two minutes ahead of playback when it
+streams, else downloaded to disk as fast as the source allows (about 640 MB for ten hours of
+YouTube Opus; see [Streaming](#streaming)). The window reaches
 `ENTROXIMER_FORWARD_BIAS` times further ahead than behind, and the same bias decides what is
 evicted first when a cap is reached. When the cache is full the download pauses rather than
 being thrown away. A track's cache is deleted when it ends, unless it repeats: then it plays
@@ -623,6 +670,7 @@ Every option is a flag or an environment variable (`entroximer --help`).
 | `ENTROXIMER_MEMORY_MAX_MB` / `ENTROXIMER_DISK_MAX_MB` | `8` / `1024` | Per-track caps |
 | `ENTROXIMER_MEMORY_TOTAL_MB` / `ENTROXIMER_DISK_TOTAL_MB` | `128` / `3072` | Caps for all tracks together; each track playing, preparing or sounding as a clip may take an equal share, up to its own caps |
 | `ENTROXIMER_LOOP_CACHE_MB` | `1024` | Disk for repeated queues' tracks once they have played, besides `ENTROXIMER_DISK_TOTAL_MB`, so that their next round plays from disk; `0` keeps none (see [Queues](#queues)) |
+| `ENTROXIMER_STREAM_AHEAD_SECS` / `ENTROXIMER_STREAM_REFILL_SECS` | `120` / `60` | How far past the playhead each download of a streamed track fetches, and how little of that is left when the next starts; the first is at least 45 s, so that the second download can tell whether a link's server honours ranges, and the refill at most half of it (see [Streaming](#streaming)) |
 | `ENTROXIMER_DATA_DIR` | `$XDG_DATA_HOME/entroximer` | Persistent state: the managed yt-dlp and the YouTube session |
 | `ENTROXIMER_YTDLP_MANAGED` | off (on in the image) | Let the engine install and update yt-dlp |
 | `ENTROXIMER_YTDLP_PACKAGE` | `yt-dlp[default,curl-cffi]` | pip requirement for the managed install |
